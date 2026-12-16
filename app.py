@@ -1,11 +1,19 @@
-from nicegui import ui
+from nicegui import ui, run
 import requests
+import requests_cache
 import os
 from datetime import datetime
-import requests_cache
 
-requests_cache.install_cache('weather_cache', backend='memory', expire_after=600)
+# API Configuration
+WEATHER_API_KEY = os.environ.get('WEATHER_API_KEY')
 
+session = requests_cache.CachedSession(
+    'weather_cache',
+    backend='memory',
+    expire_after=600
+)
+
+# Theme Configuration
 ui.dark_mode().enable()
 
 ui.colors(
@@ -20,56 +28,81 @@ ui.query('body').style(
 
 ui.page_title('SRIDHAR | Weather App')
 
-WEATHER_CODES = {
-    0: ('Clear Sky', '☀️'),
-    1: ('Mainly Clear', '🌤️'),
-    2: ('Partly Cloudy', '⛅'),
-    3: ('Overcast', '☁️'),
-    45: ('Fog', '🌫️'),
-    48: ('Fog', '🌫️'),
-    51: ('Light Drizzle', '🌦️'),
-    53: ('Drizzle', '🌦️'),
-    55: ('Heavy Drizzle', '🌧️'),
-    61: ('Light Rain', '🌧️'),
-    63: ('Rain', '🌧️'),
-    65: ('Heavy Rain', '🌧️'),
-    71: ('Light Snow', '❄️'),
-    73: ('Snow', '❄️'),
-    75: ('Heavy Snow', '❄️'),
-    80: ('Rain Showers', '🌦️'),
-    81: ('Rain Showers', '🌧️'),
-    82: ('Heavy Showers', '🌧️'),
-    95: ('Thunderstorm', '⛈️'),
-    96: ('Thunderstorm', '⛈️'),
-    99: ('Thunderstorm', '⛈️')
-}
+
+# Weather Icons
+def weather_symbol(code, is_day=1):
+
+    if code == 1000:
+        return '☀️' if is_day else '🌙'
+
+    if code == 1003:
+        return '⛅'
+
+    if code in (1006, 1009):
+        return '☁️'
+
+    if code in (1030, 1135, 1147):
+        return '🌫️'
+
+    if code in (1087, 1273, 1276, 1279, 1282):
+        return '⛈️'
+
+    if code in (
+        1066, 1114, 1117, 1210,
+        1213, 1216, 1219, 1222,
+        1225, 1255, 1258
+    ):
+        return '❄️'
+
+    return '🌧️'
 
 
-def weather_info(code):
-    return WEATHER_CODES.get(
-        code, ('Other Conditions', '🌡️')
-    )
-
-
+# Weather Information Card
 def weather_card(title, value, icon):
+
     with ui.card().classes(
         'flex-1 min-w-36 items-center p-5'
     ).style(
         'background: #1c142e;'
         'border: 1px solid #6941a5;'
-        'border-radius: 16px;'
+        'border-radius: 18px;'
     ):
+
         ui.icon(icon).classes(
-            'text-3xl text-purple-300'
+            'text-4xl text-purple-400'
         )
-        ui.label(title).classes('text-gray-400')
+
+        ui.label(title).classes(
+            'text-sm text-gray-400'
+        )
+
         ui.label(value).classes(
-            'text-xl font-bold'
+            'text-2xl font-bold'
         )
 
 
-def get_weather():
-    city = city_input.value.strip()
+# Weather API Request
+def fetch_weather(city):
+
+    response = session.get(
+        'https://api.weatherapi.com/v1/forecast.json',
+        params={
+            'key': WEATHER_API_KEY,
+            'q': city,
+            'days': 3,
+            'aqi': 'no',
+            'alerts': 'no'
+        },
+        timeout=20
+    )
+
+    return response.status_code, response.json()
+
+
+# Main Weather Function
+async def get_weather():
+
+    city = (city_input.value or '').strip()
 
     if not city:
         ui.notify(
@@ -78,67 +111,58 @@ def get_weather():
         )
         return
 
-    result.clear()
+    if not WEATHER_API_KEY:
+        ui.notify(
+            'Weather API key is missing',
+            type='negative'
+        )
+        return
+
+    search_button.disable()
+    loading.set_visibility(True)
 
     try:
-        geo = requests.get(
-            'https://geocoding-api.open-meteo.com/v1/search',
-            params={
-                'name': city,
-                'count': 1,
-                'language': 'en',
-                'format': 'json'
-            },
-            timeout=15
+
+        status, data = await run.io_bound(
+            fetch_weather, city
         )
 
-        geo.raise_for_status()
-        locations = geo.json().get('results', [])
-
-        if not locations:
+        if status == 429:
             ui.notify(
-                'City not found',
+                'API limit reached. Please try again later.',
+                type='warning'
+            )
+            return
+
+        if status != 200:
+            error_message = data.get(
+                'error', {}
+            ).get(
+                'message', 'Unable to load weather'
+            )
+
+            ui.notify(
+                error_message,
                 type='negative'
             )
             return
 
-        location = locations[0]
-
-        response = requests.get(
-            'https://api.open-meteo.com/v1/forecast',
-            params={
-                'latitude': location['latitude'],
-                'longitude': location['longitude'],
-                'current': (
-                    'temperature_2m,'
-                    'relative_humidity_2m,'
-                    'apparent_temperature,'
-                    'weather_code,'
-                    'wind_speed_10m'
-                ),
-                'daily': (
-                    'weather_code,'
-                    'temperature_2m_max,'
-                    'temperature_2m_min'
-                ),
-                'timezone': 'auto',
-                'forecast_days': 7
-            },
-            timeout=15
-        )
-
-        response.raise_for_status()
-        data = response.json()
-
+        location = data['location']
         current = data['current']
-        daily = data['daily']
+        forecast = data['forecast']['forecastday']
 
-        condition, emoji = weather_info(
-            current['weather_code']
+        condition = current['condition']['text']
+
+        emoji = weather_symbol(
+            current['condition']['code'],
+            current.get('is_day', 1)
         )
+
+        result.clear()
 
         with result:
 
+            # Main Weather Card
             with ui.card().classes(
                 'w-full items-center p-8'
             ).style(
@@ -147,163 +171,279 @@ def get_weather():
                 'border: 1px solid #8b5cf6;'
                 'border-radius: 24px;'
             ):
+
                 ui.label(
                     f"{location['name']}, "
-                    f"{location.get('country', '')}"
-                ).classes('text-2xl font-bold')
+                    f"{location['country']}"
+                ).classes(
+                    'text-2xl font-bold text-center'
+                )
 
-                ui.label(emoji).classes('text-7xl')
+                ui.label(emoji).classes(
+                    'text-7xl'
+                )
 
                 ui.label(
-                    f"{current['temperature_2m']}°C"
-                ).classes('text-6xl font-bold')
+                    f"{current['temp_c']}°C"
+                ).classes(
+                    'text-6xl font-bold'
+                )
 
                 ui.label(condition).classes(
                     'text-xl text-purple-300'
                 )
 
                 ui.label(
-                    f"Updated: {current['time'].replace('T', ' ')}"
-                ).classes('text-sm text-gray-400')
+                    f"Updated: {current['last_updated']}"
+                ).classes(
+                    'text-sm text-gray-400'
+                )
 
-            with ui.row().classes('w-full gap-4'):
+            # Weather Metrics
+            with ui.row().classes(
+                'w-full gap-4'
+            ):
 
                 weather_card(
                     'Humidity',
-                    f"{current['relative_humidity_2m']}%",
+                    f"{current['humidity']}%",
                     'water_drop'
                 )
 
                 weather_card(
                     'Wind Speed',
-                    f"{current['wind_speed_10m']} km/h",
+                    f"{current['wind_kph']} km/h",
                     'air'
                 )
 
                 weather_card(
                     'Feels Like',
-                    f"{current['apparent_temperature']}°C",
+                    f"{current['feelslike_c']}°C",
                     'thermostat'
                 )
 
+                weather_card(
+                    'Visibility',
+                    f"{current['vis_km']} km",
+                    'visibility'
+                )
+
+                weather_card(
+                    'UV Index',
+                    str(current['uv']),
+                    'wb_sunny'
+                )
+
+                weather_card(
+                    'Pressure',
+                    f"{current['pressure_mb']} hPa",
+                    'speed'
+                )
+
+            # Forecast Section
             ui.label(
-                '02 / 7-DAY WEATHER FORECAST'
+                f'02 / {len(forecast)}-DAY WEATHER FORECAST'
             ).classes(
                 'text-xl font-bold text-purple-300 mt-5'
             )
 
-            with ui.row().classes('w-full gap-3'):
+            with ui.row().classes(
+                'w-full gap-4'
+            ):
 
-                for i in range(len(daily['time'])):
+                for item in forecast:
 
                     day = datetime.strptime(
-                        daily['time'][i],
+                        item['date'],
                         '%Y-%m-%d'
                     ).strftime('%a, %d %b')
 
-                    description, symbol = weather_info(
-                        daily['weather_code'][i]
+                    info = item['day']
+
+                    symbol = weather_symbol(
+                        info['condition']['code']
                     )
 
                     with ui.card().classes(
-                        'flex-1 min-w-28 items-center p-4'
+                        'flex-1 min-w-40 items-center p-5'
                     ).style(
                         'background: #1c142e;'
                         'border: 1px solid #6941a5;'
-                        'border-radius: 14px;'
+                        'border-radius: 16px;'
                     ):
-                        ui.label(day).classes('font-bold')
-                        ui.label(symbol).classes('text-4xl')
 
-                        ui.label(description).classes(
-                            'text-xs text-center'
+                        ui.label(day).classes(
+                            'font-bold text-purple-300'
+                        )
+
+                        ui.label(symbol).classes(
+                            'text-5xl'
                         )
 
                         ui.label(
-                            f"{daily['temperature_2m_max'][i]}°C"
-                        ).classes('font-bold')
+                            info['condition']['text']
+                        ).classes(
+                            'text-sm text-center'
+                        )
 
                         ui.label(
-                            f"{daily['temperature_2m_min'][i]}°C"
-                        ).classes('text-gray-400')
+                            f"Max: {info['maxtemp_c']}°C"
+                        ).classes(
+                            'text-lg font-bold'
+                        )
+
+                        ui.label(
+                            f"Min: {info['mintemp_c']}°C"
+                        ).classes(
+                            'text-gray-400'
+                        )
+
+                        ui.label(
+                            f"Rain: {info['daily_chance_of_rain']}%"
+                        ).classes(
+                            'text-sm text-blue-300'
+                        )
 
         ui.notify(
             'Weather updated successfully',
             type='positive'
         )
 
-    except Exception as error:
+    except requests.exceptions.Timeout:
+
         ui.notify(
-            f'Unable to load weather: {error}',
+            'Connection timed out. Please try again.',
             type='negative'
         )
 
+    except requests.exceptions.RequestException:
 
+        ui.notify(
+            'Network error. Please try again.',
+            type='negative'
+        )
+
+    except Exception:
+
+        ui.notify(
+            'Unable to load weather. Please try again.',
+            type='negative'
+        )
+
+    finally:
+
+        loading.set_visibility(False)
+        search_button.enable()
+
+
+# Header
 with ui.header().classes(
     'items-center justify-between p-4'
 ).style(
     'background: #130d23;'
     'border-bottom: 1px solid #6941a5;'
 ):
+
     ui.label('SRIDHAR.WEATHER').classes(
         'text-2xl font-bold text-purple-300'
     )
 
-    ui.icon('cloud').classes(
-        'text-3xl text-purple-300'
+    ui.label('WEATHER INTELLIGENCE').classes(
+        'text-xs text-gray-400'
     )
 
 
+# Main Dashboard
 with ui.column().classes(
-    'w-full max-w-5xl mx-auto p-5 gap-5'
+    'w-full max-w-6xl mx-auto p-6 gap-5'
 ):
 
-    ui.label('LIVE WEATHER DASHBOARD').classes(
-        'text-3xl font-bold text-purple-300'
+    ui.label(
+        'LIVE WEATHER DASHBOARD'
+    ).classes(
+        'text-3xl font-bold text-purple-200'
     )
 
     ui.label(
         'Real-time weather insights and forecasts'
-    ).classes('text-gray-400')
+    ).classes(
+        'text-gray-400'
+    )
 
-    ui.label('01 / SEARCH LOCATION').classes(
+    ui.label(
+        '01 / SEARCH LOCATION'
+    ).classes(
         'text-xl font-bold text-purple-300'
     )
 
-    with ui.row().classes('w-full items-center'):
+    with ui.row().classes(
+        'w-full items-center gap-3'
+    ):
 
         city_input = ui.input(
             placeholder='Enter city name',
             value='Chennai'
-        ).props('outlined dark').classes('flex-1')
+        ).props(
+            'outlined dark'
+        ).classes(
+            'flex-1'
+        )
 
-        city_input.on('keydown.enter', get_weather)
-
-        ui.button(
+        search_button = ui.button(
             'SEARCH',
             icon='search',
             on_click=get_weather
-        ).classes('p-3')
+        ).classes(
+            'h-14 px-5'
+        )
 
-    result = ui.column().classes('w-full gap-5')
+        city_input.on(
+            'keydown.enter',
+            get_weather
+        )
 
-    ui.label(
-        'Designed & Developed by SRIDHAR'
-    ).classes(
-        'w-full text-center text-purple-300 mt-5'
+    loading = ui.spinner(
+        size='lg',
+        color='purple'
     )
 
-    ui.link(
-        'Weather data provided by Open-Meteo',
-        'https://open-meteo.com/'
-    ).classes('w-full text-center text-gray-400')
+    loading.set_visibility(False)
+
+    result = ui.column().classes(
+        'w-full gap-5'
+    )
+
+    ui.separator().classes('mt-6')
+
+    with ui.column().classes(
+        'w-full items-center gap-2'
+    ):
+
+        ui.label(
+            'Designed & Developed by SRIDHAR'
+        ).classes(
+            'text-sm text-purple-200 font-bold'
+        )
+
+        ui.link(
+            'Weather data provided by WeatherAPI',
+            'https://www.weatherapi.com/'
+        ).classes(
+            'text-sm text-gray-400'
+        )
+
+        ui.label(
+            'Python • NiceGUI • REST API'
+        ).classes(
+            'text-xs text-gray-500'
+        )
 
 
-ui.timer(0.5, get_weather, once=True)
-
+# Run Application
 ui.run(
     host='0.0.0.0',
-    port=int(os.environ.get('PORT', 8085)),
+    port=int(os.environ.get('PORT', 8080)),
     reload=False,
-    title='SRIDHAR WEATHER'
+    show=False,
+    title='SRIDHAR | Weather App'
 )
