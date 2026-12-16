@@ -2,6 +2,9 @@ from nicegui import ui
 import requests
 import os
 from datetime import datetime
+import requests_cache
+
+requests_cache.install_cache('weather_cache', backend='memory', expire_after=600)
 
 ui.dark_mode().enable()
 
